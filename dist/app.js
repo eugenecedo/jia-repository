@@ -1,5 +1,6 @@
 import {
-  accountStatuses, asTimestamp, attendanceStatuses, disciplines, escapeHTML as html, eventCalendar, memberRoles, noticeKinds,
+  accountStatuses, activityKey, activityStatuses, asTimestamp, attendanceStatuses,
+  disciplines, escapeHTML as html, eventCalendar, memberRoles, noticeKinds,
   officerPositions, parseAccountsCsv, parseAttendanceCsv, rooms,
 } from "./content.js";
 import { config } from "./config.js";
@@ -49,10 +50,13 @@ const state = {
   attendance: null,
   attendanceError: false,
   attendanceDirectory: null,
+  attendanceActivities: [],
+  activityRoster: null,
   attendanceProfiles: new Map(),
   attendanceSearch: "",
   accountSearch: "",
 };
+const uuidPattern = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 let route = readRoute();
 let pendingInstall;
 let pendingContent;
@@ -64,6 +68,8 @@ let dialogKind = "";
 let editContext = null;
 let csvRows = [];
 let attendanceRequest = null;
+let activityStatusContext = null;
+let rosterRequest = null;
 let authReturnHandled = false;
 const officerRequests = new Map();
 const attendanceRequests = new Map();
@@ -72,11 +78,13 @@ let pendingConfirmation;
 let dirtyForm;
 
 function readRoute() {
-  const [name = "home", param = "", personId = ""] = location.hash.slice(1).split("/");
+  const [name = "home", param = "", target = "", activityId = ""] = location.hash.slice(1).split("/");
   return {
     name: allViews.has(name) ? name : "home",
     param,
-    personId: /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(personId) ? personId : "",
+    personId: uuidPattern.test(target) ? target : "",
+    byPerson: target === "people",
+    activityKey: ["meeting", "event"].includes(target) && uuidPattern.test(activityId) ? target + "/" + activityId : "",
   };
 }
 
@@ -89,6 +97,17 @@ const chatRoom = () => Object.hasOwn(rooms, route.param) ? route.param : "genera
 const memberAccess = () => Boolean(state.session && !state.accessLoading && !state.accessError && (state.officer || state.application?.status === "approved"));
 
 const personRoute = () => route.name === "officer" && adminTab() === "attendance" ? route.personId : "";
+
+const isActivityAttendance = () => route.name === "officer" && adminTab() === "attendance" && !route.byPerson && !personRoute();
+
+function attendanceView() {
+  const activities = state.attendanceActivities;
+  const activity = route.activityKey
+    ? activities.find((item) => activityKey(item) === route.activityKey) ?? null
+    : activities[0] ?? null;
+  const roster = activity && state.activityRoster?.key === activityKey(activity) ? state.activityRoster : null;
+  return { byPerson: route.byPerson, activity, roster };
+}
 
 function currentRecord() {
   const records = route.name === "event" ? state.content.events : state.content.announcements;
@@ -141,7 +160,7 @@ function renderPage(focus = false) {
     join: () => view.accountPage(state, true),
     account: () => view.accountPage(state),
     chat: () => view.chatPage(state, chatRoom()),
-    officer: () => personRoute() ? view.individualAttendancePage(state, personRoute()) : view.officerPage(state, adminTab()),
+    officer: () => personRoute() ? view.individualAttendancePage(state, personRoute()) : view.officerPage(state, adminTab(), attendanceView()),
     attendance: () => view.attendancePage(state),
   };
   appView.innerHTML = (contentViews.has(route.name) ? view.siteStatus(state.connection) : "") + pages[route.name]();
@@ -180,6 +199,9 @@ function clearMemberData() {
   state.attendance = null;
   state.attendanceError = false;
   state.attendanceDirectory = null;
+  state.attendanceActivities = [];
+  state.activityRoster = null;
+  rosterRequest = null;
   state.attendanceProfiles.clear();
   attendanceRequests.clear();
   state.attendanceSearch = "";
@@ -211,7 +233,7 @@ function setFeedback(form, message, success = false) {
   element.classList.toggle("success", success);
 }
 
-const editedForms = new Set(["record", "upload-accounts", "upload-attendance", "post-member-attendance", "signup", "application"]);
+const editedForms = new Set(["record", "upload-accounts", "upload-attendance", "post-member-attendance", "activity-attendance", "activity-status", "signup", "application"]);
 const offeredInstall = new Set();
 let installCandidate;
 
@@ -393,6 +415,9 @@ async function refreshAccount({ quiet = false } = {}) {
     state.officerData = {};
     state.officerError = {};
     state.attendanceDirectory = null;
+    state.attendanceActivities = [];
+    state.activityRoster = null;
+    rosterRequest = null;
     state.attendanceProfiles.clear();
     attendanceRequests.clear();
     officerRequests.clear();
@@ -475,6 +500,7 @@ function syncPrivateView() {
     stopChat();
   }
   const person = personRoute();
+  if (isActivityAttendance() && state.officer) void refreshActivityRoster();
   if (state.officer && person && !state.attendanceProfiles.has(person)) void refreshMemberAttendance(person);
   const section = adminTab();
   if (route.name === "officer" && state.officer && !state.officerData[section] && !state.officerError[section]) {
@@ -489,12 +515,15 @@ async function refreshOfficer(section) {
   officerRequests.set(section, marker);
   state.officerError[section] = false;
   try {
-    const [records, people] = await Promise.all([
-      api.officerRecords(section), section === "attendance" ? api.activePeople() : null,
+    const loadAttendance = section === "attendance";
+    const [records, people, activities] = await Promise.all([
+      api.officerRecords(section), loadAttendance ? api.activePeople() : null,
+      loadAttendance ? api.attendanceActivities() : null,
     ]);
     if (state.session?.user.id === userId && state.officer && officerRequests.get(section) === marker) {
       state.officerData[section] = records;
       if (people) state.attendanceDirectory = people;
+      if (activities) state.attendanceActivities = activities;
     }
   } catch {
     if (state.session?.user.id === userId) state.officerError[section] = true;
@@ -503,12 +532,49 @@ async function refreshOfficer(section) {
   }
   if (section === "attendance" && personRoute()) renderPage();
   else renderOfficerResults(section);
+  if (section === "attendance" && isActivityAttendance() && !state.officerError.attendance) await refreshActivityRoster(true);
 }
 
 function renderOfficerResults(section) {
   if (route.name !== "officer" || adminTab() !== section) return;
   const results = document.getElementById("officer-results");
-  if (results) results.innerHTML = view.officerResults(state, section);
+  if (results) results.innerHTML = view.officerResults(state, section, attendanceView());
+}
+
+async function refreshActivityRoster(force = false) {
+  if (!state.officer || !isActivityAttendance()) return;
+  const { activity } = attendanceView();
+  if (!activity) return;
+  const key = activityKey(activity);
+  if (rosterRequest?.key === key || (!force && state.activityRoster?.key === key)) return;
+  const current = { key };
+  rosterRequest = current;
+  state.activityRoster = null;
+  renderOfficerResults("attendance");
+  try {
+    const people = await api.attendanceRoster(activity);
+    if (rosterRequest === current) state.activityRoster = { key, people };
+  } catch {
+    if (rosterRequest === current) state.activityRoster = { key, error: true };
+  } finally {
+    if (rosterRequest === current) {
+      rosterRequest = null;
+      renderOfficerResults("attendance");
+    }
+  }
+}
+
+function discardRosterChanges(action) {
+  if (dirtyForm?.dataset.form !== "activity-attendance") return action();
+  return confirmAction("Discard attendance changes?", "Save a draft first if you want to keep these edits.",
+    "Discard changes", () => { clearDirty(); return action(); });
+}
+
+function selectAttendanceActivity(select) {
+  const selected = select.value;
+  const { activity } = attendanceView();
+  if (activity && dirtyForm?.dataset.form === "activity-attendance") select.value = activityKey(activity);
+  discardRosterChanges(() => { location.hash = "#officer/attendance/" + selected; });
 }
 
 function stopChat() {
@@ -757,6 +823,34 @@ async function copyLink() {
   }
 }
 
+function openActivityStatus(button) {
+  const { kind, id } = button.dataset;
+  if (!state.officer || !["meeting", "event"].includes(kind)) return;
+  const section = kind === "meeting" ? "announcements" : "events";
+  const record = isActivityAttendance() ? state.attendanceActivities.find((item) => item.kind === kind && item.id === id)
+    : state.officerData[section]?.find((item) => item.id === id);
+  if (!record) return;
+  discardRosterChanges(() => {
+    if (isActivityAttendance()) renderOfficerResults("attendance");
+    activityStatusContext = { ...record, kind, starts_at: record.starts_at ?? record.meeting_at };
+    showDialog("activity-status", "Change activity status", view.activityStatusForm(activityStatusContext));
+  });
+}
+
+function selectedActivity(value) {
+  const [kind, id] = String(value ?? "").split("/");
+  if (!["meeting", "event"].includes(kind) || !uuidPattern.test(id ?? "")) {
+    throw new Error("Choose a published meeting or event.");
+  }
+  return { kind, id };
+}
+
+function submitAttendance(activity, rows, mode = "post") {
+  const input = JSON.stringify([activity.kind, activity.id, mode, rows]);
+  if (attendanceRequest?.input !== input) attendanceRequest = { input, id: crypto.randomUUID() };
+  return api.uploadAttendance(attendanceRequest.id, activity, rows, mode);
+}
+
 const actions = {
   menu: () => {
     const open = menu.classList.toggle("open");
@@ -802,30 +896,37 @@ const actions = {
   "refresh-content": () => refreshContent(true),
   "refresh-account": () => refreshAccount(),
   "refresh-attendance": refreshAttendance,
-  "refresh-officer": () => refreshOfficer(adminTab()),
+  "refresh-officer": () => discardRosterChanges(() => refreshOfficer(adminTab())),
+  "change-activity-status": openActivityStatus,
   "new-record": (button) => editRecord(undefined, "update", button),
   "new-meeting": (button) => editRecord(undefined, "meeting", button),
   "new-minutes": (button) => editRecord(undefined, "minutes", button),
   "edit-record": (button) => editRecord(button.dataset.id, "update", button),
   "refresh-member-attendance": () => refreshMemberAttendance(personRoute()),
-  "post-member-attendance": (button) => {
+  "post-member-attendance": async (button) => {
     const person = state.officer && personById(button.dataset.id);
     if (!person) return;
+    const activities = await api.attendanceActivities(person.user_id);
+    if (!state.officer || personRoute() !== person.user_id) return;
     attendanceRequest = null;
-    showDialog("post-member-attendance", "Record attendance", view.attendanceEntryForm(person));
-    dialogContent.querySelector("form").dataset.personId = person.user_id;
+    showDialog("post-member-attendance", "Record attendance", view.attendanceEntryForm(person, activities));
+    const form = dialogContent.querySelector("form");
+    if (form) form.dataset.personId = person.user_id;
   },
   "upload-accounts": () => {
     if (!state.officer) return;
     csvRows = [];
     showDialog("upload-accounts", "Upload accounts", view.uploadForm());
   },
-  "upload-attendance": () => {
+  "upload-attendance": () => discardRosterChanges(async () => {
+    if (!state.officer) return;
+    const activities = await api.attendanceActivities();
     if (!state.officer) return;
     csvRows = [];
     attendanceRequest = null;
-    showDialog("upload-attendance", "Upload attendance", view.attendanceUploadForm());
-  },
+    if (isActivityAttendance()) renderOfficerResults("attendance");
+    showDialog("upload-attendance", "Upload attendance", view.attendanceUploadForm(activities));
+  }),
   "download-event": downloadCurrentEvent,
   "download-document": downloadCurrentNotice,
   "print-notice": printCurrentNotice,
@@ -1010,39 +1111,90 @@ const forms = {
   },
   "upload-attendance": async (values) => {
     if (!state.officer || !csvRows.length) return;
-    if (!api.client) throw new Error(setupMessage);
-    const title = values.get("session_title").trim();
-    const date = values.get("session_date");
-    if (!title || !date) throw new Error("Add the meeting title and attendance date.");
-    const input = JSON.stringify([title, date, csvRows]);
-    if (attendanceRequest?.input !== input) attendanceRequest = { input, id: crypto.randomUUID() };
-    const result = await api.uploadAttendance(attendanceRequest.id, title, date, csvRows);
+    const activity = selectedActivity(values.get("activity"));
+    const result = await submitAttendance(activity, csvRows);
     if (dialogKind === "upload-attendance") closeDialog();
     csvRows = [];
+    state.attendanceProfiles.clear();
     await refreshOfficer("attendance");
     showToast(result.record_count + " attendance record(s) posted. Phone alerts queued for enabled devices.");
   },
   "post-member-attendance": async (values, form) => {
     const person = state.officer && personById(form.dataset.personId);
     if (!person) throw new Error("This member portal is unavailable.");
-    const title = values.get("session_title").trim();
-    const date = values.get("session_date");
-    if (!title || !date) throw new Error("Enter the activity title and date.");
+    const activity = selectedActivity(values.get("activity"));
     const rows = [{ email: person.email, status: values.get("attendance_status"), remarks: values.get("remarks").trim() }];
-    const input = JSON.stringify([title, date, rows]);
-    if (attendanceRequest?.input !== input) attendanceRequest = { input, id: crypto.randomUUID() };
-    await api.uploadAttendance(attendanceRequest.id, title, date, rows);
+    await submitAttendance(activity, rows);
     closeDialog();
     await refreshMemberAttendance(person.user_id);
     void refreshOfficer("attendance");
     if (person.user_id === state.session?.user.id) void refreshAttendance();
     showToast("Attendance saved. Phone alert queued for enabled devices.");
   },
+  "activity-status": async (values) => {
+    const activity = activityStatusContext;
+    if (!state.officer || !activity) return;
+    const nextStatus = values.get("activity_status");
+    const changed = await api.changeActivityStatus(activity, nextStatus);
+    const section = activity.kind === "meeting" ? "announcements" : "events";
+    if (state.officerData[section]) {
+      state.officerData[section] = state.officerData[section].map((record) => record.id === changed.id ? changed : record);
+    }
+    closeDialog();
+    renderOfficerResults(section);
+    if (isActivityAttendance()) await refreshOfficer("attendance");
+    else delete state.officerData.attendance;
+    void refreshContent(true);
+    showToast("Status set to " + activityStatuses[nextStatus] + ".");
+  },
+  "activity-attendance": async (_values, form, submitter) => {
+    const { activity, roster } = attendanceView();
+    if (!state.officer || !activity || !roster?.people || activityKey(activity) !== form.dataset.activity) return;
+    const mode = submitter?.value === "finalize" ? "finalize" : "draft";
+    const initial = new Map(roster.people.map((person) => [person.email, person]));
+    let rows = Array.from(form.querySelectorAll("[data-attendance-person]"), (row) => ({
+      email: row.dataset.attendancePerson, status: row.querySelector('[name="roster_status"]').value,
+      remarks: row.querySelector('[name="roster_remarks"]').value.trim(),
+    }));
+    if (mode === "draft") {
+      rows = rows.filter((row) => {
+        const saved = initial.get(row.email);
+        return row.status !== saved.status || row.remarks !== saved.remarks;
+      });
+      if (!rows.length) {
+        setFeedback(form, "No changes to save.", true);
+        return;
+      }
+    } else if (rows.some((row) => row.status === "unmarked")) {
+      throw new Error("Mark every person before finalizing attendance.");
+    }
+    await submitAttendance(activity, rows, mode);
+    clearDirty(form);
+    if (mode === "finalize") {
+      state.attendanceProfiles.clear();
+      if (!route.activityKey && isActivityAttendance()) {
+        history.replaceState(null, "", "#officer/attendance/" + activityKey(activity));
+        route = readRoute();
+      }
+      await refreshOfficer("attendance");
+      void refreshContent(true);
+      showToast("Attendance finalized. This activity is now Completed.");
+    } else {
+      await refreshActivityRoster(true);
+      showToast("Attendance draft saved.");
+    }
+  },
 };
 
 document.addEventListener("click", async (event) => {
-  if (event.target.closest("a[href^='#']") && dialog.open) closeDialog();
-  if (event.target.closest("a[href^='#']")) closeMenu();
+  const link = event.target.closest("a[href^='#']");
+  if (link && dirtyForm?.dataset.form === "activity-attendance" && link.hash !== location.hash) {
+    event.preventDefault();
+    discardRosterChanges(() => { location.hash = link.hash; });
+    return;
+  }
+  if (link && dialog.open) closeDialog();
+  if (link) closeMenu();
   const filter = event.target.closest("[data-filter]");
   if (filter) {
     const selected = filter.dataset.filter;
@@ -1086,6 +1238,10 @@ document.addEventListener("input", (event) => {
 
 document.addEventListener("change", async (event) => {
   const field = event.target;
+  if (field.id === "attendance-activity") {
+    selectAttendanceActivity(field);
+    return;
+  }
   markDirty(field);
   if (field.matches("[data-role-select]")) {
     const position = field.form.querySelector("[data-position-field]");
@@ -1131,19 +1287,22 @@ document.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (form.dataset.busy === "true") return;
   const values = new FormData(form);
-  const submit = form.querySelector('[type="submit"]');
+  const controls = [...form.querySelectorAll('[type="submit"]:not(:disabled)')];
   form.dataset.busy = "true";
-  submit.disabled = true;
+  for (const control of controls) control.disabled = true;
   setFeedback(form, "");
   try {
-    await handler(values, form);
+    await handler(values, form, event.submitter);
     clearDirty(form);
   } catch (error) {
     if (form.querySelector(".form-feedback")) setFeedback(form, errorMessage(error));
     else showToast(errorMessage(error));
   } finally {
     delete form.dataset.busy;
-    if (form.isConnected) submit.disabled = ["upload-accounts", "upload-attendance"].includes(form.dataset.form) && !csvRows.length;
+    if (form.isConnected) {
+      const disable = ["upload-accounts", "upload-attendance"].includes(form.dataset.form) && !csvRows.length;
+      for (const control of controls) control.disabled = disable;
+    }
   }
 });
 
@@ -1161,6 +1320,7 @@ dialog.addEventListener("close", () => {
   if (dialog.open) return;
   dialogKind = "";
   editContext = null;
+  activityStatusContext = null;
   csvRows = [];
   offerInstall();
 });

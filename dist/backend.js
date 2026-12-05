@@ -82,24 +82,38 @@ export function officerRecords(section) {
 export function attendanceFor(userId) {
   return list(table.attendanceRecords, (query) => query.eq("user_id", userId)
     .order("recorded_at", { ascending: false }).order("id"),
-  "id,status,remarks,recorded_at,session:yapac_attendance_sessions(title,attendance_date)");
+  "id,status,remarks,recorded_at,session:yapac_attendance_sessions(title,attendance_date,meeting_id,event_id)");
 }
 
-export function uploadAttendance(requestId, title, date, rows) {
+export function uploadAttendance(requestId, activity, rows, mode = "post") {
   return checked(client.rpc("yapac_upload_attendance", {
-    request_id: requestId, session_title: title, session_date: date, entries: rows,
+    request_id: requestId, activity_kind: activity.kind, activity_id: activity.id,
+    entries: rows, submission_mode: mode,
   }));
 }
 
-export async function activePeople() {
-  const people = [];
+export function changeActivityStatus(activity, nextStatus) {
+  return checked(client.rpc("yapac_set_activity_status", {
+    activity_kind: activity.kind, activity_id: activity.id,
+    expected_update: activity.updated_at, next_status: nextStatus,
+  }));
+}
+
+async function rpcList(name, args) {
+  const rows = [];
   const pageSize = 200;
   for (let offset = 0; ; offset += pageSize) {
-    const page = await checked(client.rpc("yapac_active_people").range(offset, offset + pageSize - 1));
-    people.push(...page);
-    if (page.length < pageSize) return people;
+    const page = await checked(client.rpc(name, args).range(offset, offset + pageSize - 1));
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
   }
 }
+
+export const activePeople = () => rpcList("yapac_active_people", {});
+export const attendanceActivities = (personId = null) => rpcList("yapac_activity_options", { for_person: personId });
+export const attendanceRoster = (activity) => rpcList("yapac_activity_roster", {
+  activity_kind: activity.kind, activity_id: activity.id,
+});
 
 export async function noticeRecipients(noticeId) {
   const recipients = await list("yapac_notice_recipients",

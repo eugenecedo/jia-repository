@@ -7,6 +7,11 @@ export const officerPositions = Object.freeze([
   "Legal Matters", "Project Manager", "Public Information Officer", "Layout Artist",
   "1st Year Representative", "2nd Year Representative", "3rd Year Representative", "4th Year Representative",
 ]);
+export const activityStatuses = Object.freeze({
+  planned: "Planned", ongoing: "Ongoing", completed: "Completed", cancelled: "Cancelled",
+});
+export const attendanceIsOpen = (status) => status === "planned" || status === "ongoing";
+export const activityKey = ({ kind, id }) => kind + "/" + id;
 export const attendanceStatuses = Object.freeze({ present: "Present", late: "Late", absent: "Absent", excused: "Excused" });
 export const rooms = Object.freeze({ general: "General", rehearsals: "Rehearsals" });
 const timezone = "Asia/Manila";

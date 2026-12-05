@@ -1,3 +1,18 @@
+@font-face {
+  font-family: "Newsreader";
+  src: url("./assets/fonts/newsreader.woff2") format("woff2");
+  font-display: swap;
+  font-style: normal;
+  font-weight: 200 800;
+}
+@font-face {
+  font-family: "DM Sans";
+  src: url("./assets/fonts/dm-sans.woff2") format("woff2");
+  font-display: swap;
+  font-style: normal;
+  font-weight: 100 1000;
+}
+
 :root {
   color-scheme: light;
   --ink: #251931;
@@ -17,8 +32,8 @@
   --danger: #8f2745;
   --focus: #8b38b0;
   --sidebar-width: 228px;
-  --serif: Georgia, "Times New Roman", serif;
-  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --sans: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
 html { min-width: 300px; }
@@ -42,7 +57,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   outline-offset: 3px;
 }
 h1, h2, h3, p { margin: 0; }
-h1, h2 { font-family: var(--serif); font-weight: 600; letter-spacing: -.032em; line-height: 1.12; }
+h1, h2 { font-family: var(--serif); font-weight: 650; letter-spacing: -.025em; line-height: 1.12; }
 h3 { line-height: 1.28; font-size: 1.05rem; }
 p, h1, h2, h3, .sender, .card-title { overflow-wrap: anywhere; }
 ::selection { background: #f9e098; color: var(--deep); }
@@ -187,6 +202,7 @@ body:not(.auth-locked) { padding-left: var(--sidebar-width); }
   border: 1px solid var(--line); border-radius: .67rem; text-decoration: none; color: var(--ink);
   min-width: 0; background: white;
 }
+.event-row .row-content, .notice-row .row-content { flex: 1; }
 .event-row:hover, .notice-row:hover { border-color: #c6aad6; background: #fcf9fd; }
 .date-tile {
   text-align: center; flex: 0 0 3.3rem; min-height: 3.65rem; display: grid; align-content: center;
@@ -266,13 +282,24 @@ textarea { min-height: 6.5rem; resize: vertical; }
   display: inline-flex; color: var(--plum); background: var(--lavender); border-radius: .4rem;
   padding: .22rem .5rem; font-size: .8rem; font-weight: 750; white-space: nowrap; align-self: start;
 }
-.status-label.live, .status-label.approved, .status-label.present { color: var(--green); background: #e6f3eb; }
-.status-label.pending, .status-label.late { color: var(--gold-ink); background: var(--cream); }
-.status-label.declined, .status-label.suspended, .status-label.absent { color: var(--danger); background: #fbeaf0; }
+.status-label.live, .status-label.completed, .status-label.approved, .status-label.present { color: var(--green); background: #e6f3eb; }
+.status-label.pending, .status-label.ongoing, .status-label.late { color: var(--gold-ink); background: var(--cream); }
+.status-label.declined, .status-label.suspended, .status-label.cancelled, .status-label.absent { color: var(--danger); background: #fbeaf0; }
 .status-label.excused { color: #3c4580; background: #edf0fc; }
 .attendance-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; margin-bottom: 1rem; }
 .attendance-metric { display: grid; gap: .45rem; justify-items: start; padding: .85rem; background: white; border: 1px solid var(--line); border-radius: .6rem; }
 .attendance-metric strong { font-size: 1.8rem; line-height: 1; color: var(--plum); }
+.attendance-tabs { margin-bottom: 1rem; }
+.activity-picker { max-width: 31rem; }
+.activity-heading, .detail-heading, .activity-footer {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .6rem 1rem;
+}
+.activity-heading { margin: 1rem 0 .8rem; }
+.activity-heading h2 { font-size: 1.45rem; }
+.activity-heading .meta { margin-top: .2rem; }
+.activity-footer .form-note { max-width: 27rem; }
+.attendance-roster select { min-width: 8.2rem; }
+.attendance-roster input { min-width: 9rem; }
 .table-wrap { overflow-x: auto; max-width: 100%; background: white; border: 1px solid var(--line); border-radius: .7rem; }
 .attendance-table { width: 100%; min-width: 420px; border-collapse: collapse; text-align: left; }
 .attendance-table th { background: var(--lavender); color: var(--plum); font-weight: 750; }

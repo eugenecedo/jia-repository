@@ -27,6 +27,8 @@ create table if not exists public.yapac_announcements (
   )
 );
 
+alter table public.yapac_announcements add column if not exists activity_status text not null default 'planned'
+  check (activity_status in ('planned', 'ongoing', 'completed', 'cancelled'));
 alter table public.yapac_announcements add column if not exists attachment_path text;
 alter table public.yapac_announcements add column if not exists audience text not null default 'all';
 alter table public.yapac_announcements drop constraint if exists yapac_announcements_kind_check;
@@ -65,6 +67,9 @@ create table if not exists public.yapac_events (
   updated_at timestamptz not null default now()
 );
 
+alter table public.yapac_events add column if not exists activity_status text not null default 'planned'
+  check (activity_status in ('planned', 'ongoing', 'completed', 'cancelled'));
+
 create table if not exists public.yapac_applications (
   user_id uuid primary key default auth.uid() references auth.users(id) on delete cascade,
   email text not null default (auth.jwt() ->> 'email'),
@@ -101,8 +106,23 @@ create table if not exists public.yapac_attendance_sessions (
   id uuid primary key default gen_random_uuid(),
   title text not null check (char_length(btrim(title)) between 1 and 120),
   attendance_date date not null,
-  created_at timestamptz not null default now(),
-  unique (attendance_date, title)
+  created_at timestamptz not null default now()
+);
+alter table public.yapac_attendance_sessions drop constraint if exists yapac_attendance_sessions_attendance_date_title_key;
+alter table public.yapac_attendance_sessions add column if not exists meeting_id uuid references public.yapac_announcements(id);
+alter table public.yapac_attendance_sessions add column if not exists event_id uuid references public.yapac_events(id);
+alter table public.yapac_attendance_sessions drop constraint if exists yapac_attendance_activity_link;
+alter table public.yapac_attendance_sessions add constraint yapac_attendance_activity_link
+  check (num_nonnulls(meeting_id, event_id) <= 1);
+create unique index if not exists yapac_attendance_meeting on public.yapac_attendance_sessions (meeting_id);
+create unique index if not exists yapac_attendance_event on public.yapac_attendance_sessions (event_id);
+
+create table if not exists yapac_private.attendance_drafts (
+  session_id uuid not null references public.yapac_attendance_sessions(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  status text not null check (status in ('unmarked', 'present', 'late', 'absent', 'excused')),
+  remarks text not null default '' check (char_length(remarks) <= 200),
+  primary key (session_id, user_id)
 );
 
 create table if not exists public.yapac_attendance_records (
@@ -545,6 +565,12 @@ begin
       raise exception 'This notice changed. Refresh the list and open it again.' using errcode = '40001';
     end if;
   end if;
+  if old_notice.kind = 'meeting' and notice ->> 'kind' is distinct from 'meeting'
+    and (old_notice.activity_status <> 'planned' or exists (
+      select 1 from public.yapac_attendance_sessions where meeting_id = old_notice.id
+    )) then
+    raise exception 'Keep this record as a meeting notice because it already has a lifecycle or attendance.';
+  end if;
   was_published := old_notice.is_published;
   select coalesce(array_agg(user_id), '{}'::uuid[]) into previous_ids
   from public.yapac_notice_recipients where notice_id = old_notice.id;
@@ -615,14 +641,149 @@ $$;
 revoke all on function public.yapac_bootstrap_first_admin(text, text) from public, anon, authenticated;
 grant execute on function public.yapac_bootstrap_first_admin(text, text) to service_role;
 
--- The whole attendance upload, including its push deliveries, commits together.
+create or replace view yapac_private.attendance_activities as
+select 'meeting'::text as kind, id, title, meeting_at as starts_at, activity_status, updated_at, audience
+from public.yapac_announcements
+where kind = 'meeting' and is_published and meeting_at is not null
+union all
+select 'event', id, title, starts_at, activity_status, updated_at, 'all'
+from public.yapac_events
+where is_published;
+
+-- Carry forward a legacy session only when title and Philippine date identify one activity.
+with candidates as (
+  select session.id as session_id, activity.kind, activity.id as activity_id,
+    count(*) over (partition by session.id) as activity_matches,
+    count(*) over (partition by activity.kind, activity.id) as session_matches
+  from public.yapac_attendance_sessions as session
+  join yapac_private.attendance_activities as activity
+    on activity.title = session.title and (activity.starts_at at time zone 'Asia/Manila')::date = session.attendance_date
+  where session.meeting_id is null and session.event_id is null
+    and not exists (
+      select 1 from public.yapac_attendance_sessions as linked
+      where (activity.kind = 'meeting' and linked.meeting_id = activity.id)
+        or (activity.kind = 'event' and linked.event_id = activity.id)
+    )
+)
+update public.yapac_attendance_sessions as session
+set meeting_id = case when candidate.kind = 'meeting' then candidate.activity_id end,
+    event_id = case when candidate.kind = 'event' then candidate.activity_id end
+from candidates as candidate
+where session.id = candidate.session_id and candidate.activity_matches = 1 and candidate.session_matches = 1;
+
+create or replace function public.yapac_activity_options(for_person uuid default null)
+returns table (kind text, id uuid, title text, starts_at timestamptz, activity_status text, updated_at timestamptz)
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not exists (select 1 from public.yapac_officers where user_id = auth.uid()) then
+    raise exception 'Admin access is required.' using errcode = '42501';
+  end if;
+  return query
+  select activity.kind, activity.id, activity.title, activity.starts_at, activity.activity_status, activity.updated_at
+  from yapac_private.attendance_activities as activity
+  where for_person is null or activity.audience = 'all' or exists (
+    select 1 from public.yapac_notice_recipients as recipient
+    where recipient.notice_id = activity.id and recipient.user_id = for_person
+  )
+  order by case when activity.activity_status = 'ongoing' then 0
+      when activity.activity_status = 'planned' and activity.starts_at >= now() then 1
+      when activity.activity_status = 'planned' then 2 else 3 end,
+    case when activity.activity_status = 'planned' and activity.starts_at >= now() then activity.starts_at end,
+    activity.starts_at desc, activity.kind, activity.id;
+end;
+$$;
+revoke all on function public.yapac_activity_options(uuid) from public, anon, authenticated;
+grant execute on function public.yapac_activity_options(uuid) to authenticated;
+
+create or replace function public.yapac_set_activity_status(
+  activity_kind text, activity_id uuid, next_status text, expected_update timestamptz
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  changed jsonb;
+begin
+  if not exists (select 1 from public.yapac_officers where user_id = auth.uid()) then
+    raise exception 'Admin access is required.' using errcode = '42501';
+  end if;
+  if next_status is null or next_status not in ('planned', 'ongoing', 'cancelled') then
+    raise exception 'Use Finalize attendance to complete a meeting or event.' using errcode = '22023';
+  end if;
+  if activity_kind = 'meeting' then
+    update public.yapac_announcements as activity set activity_status = next_status
+    where activity.id = activity_id and activity.kind = 'meeting' and activity.updated_at = expected_update
+    returning to_jsonb(activity) into changed;
+  elsif activity_kind = 'event' then
+    update public.yapac_events as activity set activity_status = next_status
+    where activity.id = activity_id and activity.updated_at = expected_update
+    returning to_jsonb(activity) into changed;
+  end if;
+  if changed is null then
+    raise exception 'This activity changed. Refresh it before changing the status.' using errcode = '40001';
+  end if;
+  return changed;
+end;
+$$;
+revoke all on function public.yapac_set_activity_status(text, uuid, text, timestamptz) from public, anon, authenticated;
+grant execute on function public.yapac_set_activity_status(text, uuid, text, timestamptz) to authenticated;
+
+create or replace function public.yapac_activity_roster(activity_kind text, activity_id uuid)
+returns table (user_id uuid, full_name text, email text, member_role text, status text, remarks text)
+language plpgsql security definer set search_path = '' as $$
+declare
+  activity yapac_private.attendance_activities%rowtype;
+  session_key uuid;
+begin
+  if not exists (select 1 from public.yapac_officers where yapac_officers.user_id = auth.uid()) then
+    raise exception 'Admin access is required.' using errcode = '42501';
+  end if;
+  select * into activity from yapac_private.attendance_activities
+  where kind = activity_kind and id = activity_id;
+  if not found then
+    raise exception 'Choose a published meeting or event.' using errcode = '22023';
+  end if;
+  select session.id into session_key from public.yapac_attendance_sessions as session
+  where (activity_kind = 'meeting' and session.meeting_id = activity_id)
+     or (activity_kind = 'event' and session.event_id = activity_id);
+  if activity.activity_status in ('completed', 'cancelled') then
+    return query
+    select record.user_id, coalesce(officer.display_name, application.full_name, account.email), account.email::text,
+      case when officer.user_id is not null then 'Admin'
+        when application.member_role = 'org_officer' then application.member_position
+        when application.member_role = 'performer' then 'Performer' else 'Member' end,
+      record.status, record.remarks
+    from public.yapac_attendance_records as record
+    join auth.users as account on account.id = record.user_id
+    left join public.yapac_applications as application on application.user_id = record.user_id
+    left join public.yapac_officers as officer on officer.user_id = record.user_id
+    where record.session_id = session_key
+    order by 2, 1;
+    return;
+  end if;
+  return query
+  select person.user_id, person.full_name, person.email, person.member_role,
+    coalesce(draft.status, record.status, 'unmarked'), coalesce(draft.remarks, record.remarks, '')
+  from public.yapac_active_people() as person
+  left join public.yapac_attendance_records as record on record.user_id = person.user_id and record.session_id = session_key
+  left join yapac_private.attendance_drafts as draft on draft.user_id = person.user_id and draft.session_id = session_key
+  where activity.audience = 'all' or exists (
+    select 1 from public.yapac_notice_recipients as recipient
+    where recipient.notice_id = activity_id and recipient.user_id = person.user_id
+  )
+  order by person.full_name, person.user_id;
+end;
+$$;
+revoke all on function public.yapac_activity_roster(text, uuid) from public, anon, authenticated;
+grant execute on function public.yapac_activity_roster(text, uuid) to authenticated;
+
+-- Bind each attendance submission to the published activity that supplied its roster.
+drop function if exists public.yapac_upload_attendance(uuid, text, date, jsonb);
 create or replace function public.yapac_upload_attendance(
-  request_id uuid, session_title text, session_date date, entries jsonb
+  request_id uuid, activity_kind text, activity_id uuid, entries jsonb, submission_mode text default 'post'
 )
 returns jsonb language plpgsql security definer set search_path = '' as $$
 declare
   officer uuid := auth.uid();
-  clean_title text := btrim(session_title);
+  activity yapac_private.attendance_activities%rowtype;
   prior yapac_private.attendance_uploads%rowtype;
   input_hash text;
   matched_entries jsonb;
@@ -631,16 +792,16 @@ declare
   entry_count int;
 begin
   if officer is null or not exists (select 1 from public.yapac_officers where user_id = officer) then
-    raise exception 'Only YAPAC officers can upload attendance.' using errcode = '42501';
+    raise exception 'Only YAPAC admins can save attendance.' using errcode = '42501';
   end if;
-  if request_id is null or session_date is null or not isfinite(session_date)
-    or clean_title is null or char_length(clean_title) not between 1 and 120
+  if request_id is null or activity_id is null or activity_kind is null or activity_kind not in ('meeting', 'event')
+    or submission_mode is null or submission_mode not in ('post', 'draft', 'finalize')
     or jsonb_typeof(entries) is distinct from 'array' then
-    raise exception 'Enter a meeting title, date, and attendance CSV.' using errcode = '22023';
+    raise exception 'Choose a meeting or event and enter attendance.' using errcode = '22023';
   end if;
   entry_count := jsonb_array_length(entries);
-  if entry_count not between 1 and 250 or octet_length(entries::text) > 180000 then
-    raise exception 'Upload between 1 and 250 attendance rows.' using errcode = '22023';
+  if entry_count < 1 or octet_length(entries::text) > 1000000 or (submission_mode = 'post' and entry_count > 250) then
+    raise exception 'Check the size of the attendance submission.' using errcode = '22023';
   end if;
   if exists (select 1 from jsonb_array_elements(entries) as entry where jsonb_typeof(entry) <> 'object') then
     raise exception 'Use one email and status per attendance row.' using errcode = '22023';
@@ -648,70 +809,111 @@ begin
   if exists (
     select 1 from jsonb_to_recordset(entries) as row(email text, status text, remarks text)
     where row.email is null or char_length(btrim(row.email)) not between 3 and 254
-      or row.status is null or lower(btrim(row.status)) not in ('present', 'late', 'absent', 'excused')
+      or row.status is null or (
+        lower(btrim(row.status)) not in ('present', 'late', 'absent', 'excused')
+        and (submission_mode <> 'draft' or lower(btrim(row.status)) <> 'unmarked')
+      )
       or char_length(coalesce(row.remarks, '')) > 200
   ) then
-    raise exception 'Check the email, status, and remarks in each attendance row.' using errcode = '22023';
+    raise exception 'Check the attendance status and remarks for each person.' using errcode = '22023';
   end if;
-  if (
-    select count(distinct lower(btrim(row.email))) from jsonb_to_recordset(entries) as row(email text)
-  ) <> entry_count then
-    raise exception 'Use each email only once per attendance upload.' using errcode = '22023';
+  if (select count(distinct lower(btrim(row.email))) from jsonb_to_recordset(entries) as row(email text)) <> entry_count then
+    raise exception 'Use each email only once per attendance submission.' using errcode = '22023';
   end if;
 
-  input_hash := md5(jsonb_build_array(clean_title, session_date, entries)::text);
+  input_hash := md5(jsonb_build_array(activity_kind, activity_id, submission_mode, entries)::text);
   perform pg_advisory_xact_lock(hashtextextended(request_id::text, 0));
   select * into prior from yapac_private.attendance_uploads where id = request_id;
   if found then
     if prior.officer_id <> officer or prior.input_hash <> input_hash then
-      raise exception 'Start a new upload when the attendance file or meeting changes.' using errcode = '22023';
+      raise exception 'Start a new submission when the meeting or attendance changes.' using errcode = '22023';
     end if;
     return jsonb_build_object('session_id', prior.session_id, 'record_count', prior.record_count);
   end if;
 
-  with matched as (
+  if activity_kind = 'meeting' then
+    perform 1 from public.yapac_announcements where id = activity_id for update;
+  else
+    perform 1 from public.yapac_events where id = activity_id for update;
+  end if;
+  select * into activity from yapac_private.attendance_activities
+  where kind = activity_kind and id = activity_id;
+  if not found then
+    raise exception 'Choose a published meeting or event.' using errcode = '22023';
+  end if;
+  if activity.activity_status not in ('planned', 'ongoing') then
+    raise exception 'Reopen this activity before editing attendance.' using errcode = '22023';
+  end if;
+  if submission_mode = 'finalize'
+    and (activity.starts_at at time zone 'Asia/Manila')::date > (now() at time zone 'Asia/Manila')::date then
+    raise exception 'Finalization opens on the scheduled date in Philippine time.' using errcode = '22023';
+  end if;
+
+  with roster as materialized (select * from public.yapac_activity_roster(activity_kind, activity_id)), matched as (
     select lower(btrim(row.email)) as email, lower(btrim(row.status)) as status,
-      btrim(coalesce(row.remarks, '')) as remarks, (
-        select account.id from auth.users as account
-        where lower(account.email) = lower(btrim(row.email)) and account.email_confirmed_at is not null
-          and (
-            exists (select 1 from public.yapac_officers where user_id = account.id) or
-            exists (select 1 from public.yapac_applications where user_id = account.id and status = 'approved')
-          )
-        order by account.id limit 1
-      ) as user_id
+      btrim(coalesce(row.remarks, '')) as remarks, person.user_id
     from jsonb_to_recordset(entries) as row(email text, status text, remarks text)
+    left join roster as person on lower(person.email) = lower(btrim(row.email))
   )
   select jsonb_agg(to_jsonb(matched)), min(email) filter (where user_id is null)
     into matched_entries, unknown_address from matched;
   if unknown_address is not null then
-    raise exception 'No approved account found for %.', unknown_address using errcode = '22023';
+    raise exception '% is not on this activity roster.', unknown_address using errcode = '22023';
+  end if;
+  if submission_mode = 'finalize' and entry_count <> (
+    select count(*) from public.yapac_activity_roster(activity_kind, activity_id)
+  ) then
+    raise exception 'Mark every person on the current roster before finalizing.' using errcode = '22023';
   end if;
 
-  insert into public.yapac_attendance_sessions (title, attendance_date)
-  values (clean_title, session_date)
-  on conflict (attendance_date, title) do update set title = excluded.title
-  returning id into chosen_session;
+  if activity_kind = 'meeting' then
+    insert into public.yapac_attendance_sessions (title, attendance_date, meeting_id)
+    values (activity.title, (activity.starts_at at time zone 'Asia/Manila')::date, activity_id)
+    on conflict (meeting_id) do update set title = excluded.title, attendance_date = excluded.attendance_date
+    returning id into chosen_session;
+  else
+    insert into public.yapac_attendance_sessions (title, attendance_date, event_id)
+    values (activity.title, (activity.starts_at at time zone 'Asia/Manila')::date, activity_id)
+    on conflict (event_id) do update set title = excluded.title, attendance_date = excluded.attendance_date
+    returning id into chosen_session;
+  end if;
 
-  with recorded as (
-    insert into public.yapac_attendance_records (session_id, user_id, status, remarks)
+  if submission_mode = 'draft' then
+    insert into yapac_private.attendance_drafts (session_id, user_id, status, remarks)
     select chosen_session, row.user_id, row.status, row.remarks
     from jsonb_to_recordset(matched_entries) as row(user_id uuid, status text, remarks text)
-    on conflict (session_id, user_id) do update set status = excluded.status,
-      remarks = excluded.remarks, recorded_at = now()
-    returning id, user_id
-  )
-  insert into yapac_private.push_deliveries (attendance_id, endpoint, dispatch_id)
-  select recorded.id, subscription.endpoint, request_id
-  from recorded join public.yapac_push_subscriptions as subscription on subscription.user_id = recorded.user_id;
-
+    on conflict (session_id, user_id) do update set status = excluded.status, remarks = excluded.remarks;
+  else
+    with recorded as (
+      insert into public.yapac_attendance_records as previous (session_id, user_id, status, remarks)
+      select chosen_session, row.user_id, row.status, row.remarks
+      from jsonb_to_recordset(matched_entries) as row(user_id uuid, status text, remarks text)
+      on conflict (session_id, user_id) do update set status = excluded.status, remarks = excluded.remarks, recorded_at = now()
+      where submission_mode = 'post' or previous.status is distinct from excluded.status or previous.remarks is distinct from excluded.remarks
+      returning id, user_id
+    )
+    insert into yapac_private.push_deliveries (attendance_id, endpoint, dispatch_id)
+    select recorded.id, subscription.endpoint, request_id
+    from recorded join public.yapac_push_subscriptions as subscription on subscription.user_id = recorded.user_id;
+    delete from yapac_private.attendance_drafts as draft where draft.session_id = chosen_session
+      and (submission_mode = 'finalize' or exists (
+        select 1 from jsonb_to_recordset(matched_entries) as row(user_id uuid) where row.user_id = draft.user_id
+      ));
+  end if;
+  if submission_mode = 'finalize' then
+    if activity_kind = 'meeting' then
+      update public.yapac_announcements set activity_status = 'completed' where id = activity_id;
+    else
+      update public.yapac_events set activity_status = 'completed' where id = activity_id;
+    end if;
+  end if;
   insert into yapac_private.attendance_uploads (id, officer_id, session_id, record_count, input_hash)
   values (request_id, officer, chosen_session, entry_count, input_hash);
   return jsonb_build_object('session_id', chosen_session, 'record_count', entry_count);
 end;
 $$;
-revoke all on function public.yapac_upload_attendance(uuid, text, date, jsonb) from public, anon, authenticated;
-grant execute on function public.yapac_upload_attendance(uuid, text, date, jsonb) to authenticated;
+revoke all on function public.yapac_upload_attendance(uuid, text, uuid, jsonb, text) from public, anon, authenticated;
+grant execute on function public.yapac_upload_attendance(uuid, text, uuid, jsonb, text) to authenticated;
 
 -- Only the Edge Function service role can claim and finish deliveries.
 drop function if exists public.yapac_claim_push_jobs();

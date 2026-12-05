@@ -1,10 +1,11 @@
-const CACHE_VERSION = "3";
+const CACHE_VERSION = "4";
 const CACHE_PREFIX = "yapac-" + self.registration.scope + "-";
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./content.js", "./backend.js",
   "./config.js", "./views.js", "./manifest.webmanifest", "./vendor/supabase.js",
   "./assets/yapac-seal.png", "./assets/icon-192.png",
+  "./assets/fonts/dm-sans.woff2", "./assets/fonts/newsreader.woff2",
   "./assets/icon-512.png", "./assets/accounts-template.csv", "./assets/attendance-template.csv",
 ].map((path) => new URL(path, self.registration.scope).href);
 const staticFiles = new Set(SHELL);

@@ -1,5 +1,6 @@
 import {
-  accountStatuses, asLocalInput, attendanceStatuses, clock, dateTime, day, disciplines, escapeHTML as html,
+  accountStatuses, activityKey, activityStatuses, asLocalInput, attendanceIsOpen, attendanceStatuses,
+  clock, dateTime, day, disciplines, escapeHTML as html,
   formatManila, memberRoles, noticeKinds, officerPositions, rooms,
 } from "./content.js";
 
@@ -26,6 +27,16 @@ function section(label, url, body, linkLabel) {
   </section>`;
 }
 
+function activityBadge(status) {
+  const key = Object.hasOwn(activityStatuses, status) ? status : "planned";
+  return `<span class="status-label ${key}">${activityStatuses[key]}</span>`;
+}
+
+function activityChangeButton(kind, id) {
+  return `<button type="button" class="button button-outline" data-action="change-activity-status"
+    data-kind="${kind}" data-id="${html(id)}">Change status</button>`;
+}
+
 function eventRow(event) {
   const date = formatManila(event.starts_at, { day: "numeric" });
   const month = formatManila(event.starts_at, { month: "short" });
@@ -35,6 +46,7 @@ function eventRow(event) {
       <p class="meta"><time datetime="${html(event.starts_at)}">${dateTime(event.starts_at)}</time> · ${html(disciplines[event.category])}</p>
       <p class="meta">${icon("map")}${html(event.venue)}</p>
     </div>
+    ${activityBadge(event.activity_status)}
   </a>`;
 }
 
@@ -42,13 +54,15 @@ function announcementRow(notice) {
   return `<a class="notice-row" href="#notice/${encodeURIComponent(notice.id)}">
     <span class="notice-icon">${icon(notice.kind === "meeting" ? "calendar" : "notice")}</span>
     <div class="row-content"><p class="section-tag">${html(noticeKinds[notice.kind])}</p>
-      <h3>${html(notice.title)}</h3><p class="meta">${day(notice.published_at)}</p>
+      <h3>${html(notice.title)}</h3><p class="meta">${notice.kind === "meeting" ? dateTime(notice.meeting_at) : day(notice.published_at)}</p>
     </div>
+    ${notice.kind === "meeting" ? activityBadge(notice.activity_status) : ""}
   </a>`;
 }
 
 export function home(state) {
-  const upcoming = state.content.events.filter((event) => new Date(event.ends_at ?? event.starts_at) >= Date.now());
+  const upcoming = state.content.events.filter((event) => attendanceIsOpen(event.activity_status)
+    && (event.activity_status === "ongoing" || new Date(event.ends_at ?? event.starts_at) >= Date.now()));
   const eventList = upcoming.slice(0, 2).map(eventRow).join("") || empty("There are no upcoming events.");
   const notices = state.content.announcements.slice(0, 3).map(announcementRow).join("") || empty("There are no published announcements.");
   return `<section class="dashboard-intro">
@@ -98,8 +112,10 @@ export function catalogResults(sectionName, filter, content, search) {
   if (!list.length) return empty("No " + sectionName + " match this view.");
   if (!isEvents) return `<div class="stack">${list.map(announcementRow).join("")}</div>`;
   const now = Date.now();
-  const past = list.filter((event) => new Date(event.ends_at ?? event.starts_at) < now).reverse();
-  const upcoming = list.filter((event) => new Date(event.ends_at ?? event.starts_at) >= now);
+  const pastEvent = (event) => event.activity_status === "completed" || event.activity_status === "cancelled"
+    || (event.activity_status !== "ongoing" && new Date(event.ends_at ?? event.starts_at) < now);
+  const past = list.filter(pastEvent).reverse();
+  const upcoming = list.filter((event) => !pastEvent(event));
   const eventGroup = (label, entries) => entries.length
     ? `<h2 class="list-head">${label}</h2><div class="stack">${entries.map(eventRow).join("")}</div>` : "";
   return eventGroup("Upcoming", upcoming) + eventGroup("Past events", past);
@@ -127,7 +143,9 @@ export function detail(kind, record, loading) {
     ? action(record.kind === "minutes" ? "Download minutes" : "Download notice PDF", "download-document", "primary") : "";
   return `<article class="content-width">${back}<div class="page-panel details">
     <p class="section-tag">${html(category)}${record.notice_no ? " · " + html(record.notice_no) : ""}</p>
-    <h1>${html(record.title)}</h1>
+    <div class="detail-heading"><h1>${html(record.title)}</h1>
+      ${isEvent || record.kind === "meeting" ? activityBadge(record.activity_status) : ""}
+    </div>
     ${isEvent ? "" : `<p class="meta">Published ${day(record.published_at)}${record.audience === "selected" ? " · By invitation" : ""}</p>`}
     ${facts}<p class="detail-body">${html(record.description ?? record.body)}</p>
     <div class="button-row">${attachment}${print}${save}${action(icon("link") + " Copy link", "copy-link")}</div>
@@ -234,7 +252,7 @@ export function attendancePage(state) {
 }
 
 export function individualAttendancePage(state, personId) {
-  const back = '<a class="back-link" href="#officer/attendance">Back to member attendance</a>';
+  const back = '<a class="back-link" href="#officer/attendance/people">Back to member attendance</a>';
   if (!state.officer) return panel("Admin access required", "Open My Attendance to view your personal record.");
   if (!state.attendanceDirectory) return back + empty(state.officerError.attendance ? "The member list could not be loaded." : "Loading member portal…");
   const person = state.attendanceDirectory.find((entry) => entry.user_id === personId);
@@ -266,7 +284,9 @@ function attendanceHistory(entries, error) {
     const session = record.session;
     const label = attendanceStatuses[record.status];
     const date = session?.attendance_date ? day(session.attendance_date + "T00:00:00+08:00") : "";
-    return `<tr><td><strong>${html(session?.title ?? "Meeting or activity")}</strong></td>
+    const type = session?.meeting_id ? "Meeting" : session?.event_id ? "Event" : "";
+    return `<tr><td><strong>${html(session?.title ?? "Meeting or activity")}</strong>
+      ${type ? `<div class="meta">${type}</div>` : ""}</td>
       <td>${date}</td><td><span class="status-label ${html(record.status)}">${html(label)}</span></td>
       <td>${record.remarks ? html(record.remarks) : "—"}</td></tr>`;
   }).join("");
@@ -282,12 +302,12 @@ const adminTabs = Object.freeze({
   applications: "Account Management", attendance: "Attendance",
 });
 
-export function officerPage(state, sectionName) {
+export function officerPage(state, sectionName, attendanceView = {}) {
   const headingText = { approvals: "Account Approval", applications: "Account Management", attendance: "Member Attendance" }[sectionName] ?? "Admin Desk";
   const description = {
     approvals: "Review sign-ups and invitations waiting for approval.",
     applications: "Manage member access and send account invitations.",
-    attendance: "Open a member’s portal or upload attendance in bulk.",
+    attendance: "Choose a scheduled meeting or event, or open a member’s attendance history.",
   }[sectionName] ?? (state.officer ? "Signed in as " + html(state.officer.display_name) + "." : "Manage YAPAC records and access.");
   const heading = title(headingText, description);
   if (!state.officer) return heading + panel("Admin access required", "An admin account can open the Admin Desk.", linkTo("account", "Back to your account"));
@@ -303,7 +323,7 @@ export function officerPage(state, sectionName) {
   }[sectionName];
   const search = sectionName === "applications" ? `<label class="filter-search">${icon("search")}
     <input type="search" id="account-search" value="${html(state.accountSearch)}" placeholder="Search accounts" aria-label="Search accounts">
-  </label>` : sectionName === "attendance" ? `<label class="filter-search">${icon("search")}
+  </label>` : sectionName === "attendance" && attendanceView.byPerson ? `<label class="filter-search">${icon("search")}
     <input type="search" id="attendance-search" value="${html(state.attendanceSearch)}" placeholder="Find a member" aria-label="Search member attendance">
   </label>` : "";
 
@@ -311,15 +331,22 @@ export function officerPage(state, sectionName) {
     <nav class="tab-list" aria-label="Admin sections">${tabs}</nav>
   </div><section class="section-panel">
     <div class="admin-tools">${search}<div class="button-row">${action("Refresh", "refresh-officer")}${add}</div></div>
-    <div id="officer-results">${officerResults(state, sectionName)}</div>
+    ${sectionName === "attendance" ? `<nav class="tab-list attendance-tabs" aria-label="Attendance view">
+      <a class="tab" href="#officer/attendance"${!attendanceView.byPerson ? ' aria-current="page"' : ""}>By meeting or event</a>
+      <a class="tab" href="#officer/attendance/people"${attendanceView.byPerson ? ' aria-current="page"' : ""}>By person</a>
+    </nav>` : ""}
+    <div id="officer-results">${officerResults(state, sectionName, attendanceView)}</div>
   </section>`;
 }
 
-export function officerResults(state, sectionName) {
+export function officerResults(state, sectionName, attendanceView = {}) {
   if (state.officerError[sectionName]) return empty("The list could not be loaded. Use Refresh to try again.");
   const records = state.officerData[sectionName];
   if (!records) return '<p class="meta" role="status">Loading records…</p>';
-  if (sectionName === "attendance") return attendanceDirectory(state, records);
+  if (sectionName === "attendance") {
+    return attendanceView.byPerson ? attendanceDirectory(state, records)
+      : activityAttendance(state.attendanceActivities, attendanceView.activity, attendanceView.roster);
+  }
   if (!records.length) {
     const message = { approvals: "There are no pending requests.", applications: "There are no member accounts.", attendance: "There are no attendance uploads." };
     return empty(message[sectionName] ?? "There are no records yet.");
@@ -354,9 +381,84 @@ export function officerResults(state, sectionName) {
     <article class="admin-row">
       <div class="row-content"><h3>${html(record.title)}</h3>
         <p class="meta">${record.category ? html(disciplines[record.category]) + " · " + dateTime(record.starts_at) : html(noticeKinds[record.kind])}</p></div>
+      <div class="button-row">
       <span class="status-label${record.is_published ? " live" : ""}">${record.is_published ? "Published" : "Draft"}${record.audience === "selected" ? " · Selected" : ""}</span>
+      ${record.category || record.kind === "meeting" ? activityBadge(record.activity_status) + activityChangeButton(record.category ? "event" : "meeting", record.id) : ""}
       <button type="button" class="button button-outline" data-action="edit-record" data-id="${html(record.id)}">Edit</button>
-    </article>`).join("")}</div>`;
+    </div></article>`).join("")}</div>`;
+}
+
+function activityOptions(activities, current = "", onlyOpen = false) {
+  return [["meeting", "Meeting notices"], ["event", "Events"]].map(([kind, label]) => {
+    const options = activities.filter((activity) => activity.kind === kind).map((activity) => {
+      const key = activityKey(activity);
+      const status = activityStatuses[activity.activity_status];
+      const available = !onlyOpen || attendanceIsOpen(activity.activity_status);
+      return `<option value="${html(key)}"${key === current ? " selected" : ""}${available ? "" : " disabled"}>
+        ${html(activity.title)} · ${dateTime(activity.starts_at)} · ${html(status)}
+      </option>`;
+    }).join("");
+    return options ? `<optgroup label="${label}">${options}</optgroup>` : "";
+  }).join("");
+}
+
+function attendancePicker(activities) {
+  return `<label class="field">Meeting or event
+    <select name="activity" required>
+      <option value="">Choose a meeting or event</option>${activityOptions(activities, "", true)}
+    </select>
+  </label>`;
+}
+
+function activityAttendance(activities, activity, roster) {
+  if (!activities?.length) return empty("Publish a meeting notice or event to open its attendance roster.");
+  const picker = `<label class="field activity-picker">Meeting or event
+    <select id="attendance-activity">${activityOptions(activities, activity ? activityKey(activity) : "")}</select>
+  </label>`;
+  if (!activity) return picker + empty("Choose a published meeting or event.");
+  const open = attendanceIsOpen(activity.activity_status);
+  const heading = `<div class="activity-heading">
+    <div><h2>${html(activity.title)}</h2><p class="meta">${dateTime(activity.starts_at)} PHT</p></div>
+    <div class="button-row">${activityBadge(activity.activity_status)}${activityChangeButton(activity.kind, activity.id)}</div>
+  </div>`;
+  if (!roster) return picker + heading + '<p role="status" class="meta">Loading attendance roster…</p>';
+  if (roster.error) return picker + heading + empty("Could not load this roster. Use Refresh to try again.");
+  if (!roster.people.length) return picker + heading + empty(open ? "There are no approved invitees for this activity." : "No attendance was posted for this activity.");
+  const statuses = { unmarked: "Unmarked", ...attendanceStatuses };
+  const rows = roster.people.map((person) => `<tr data-attendance-person="${html(person.email)}">
+    <td><strong>${html(person.full_name)}</strong><div class="meta">${html(person.member_role)}</div></td>
+    <td>${open ? `<select name="roster_status" aria-label="Attendance for ${html(person.full_name)}">${options(statuses, person.status)}</select>`
+      : `<span class="status-label ${html(person.status)}">${html(statuses[person.status])}</span>`}</td>
+    <td>${open ? `<input name="roster_remarks" aria-label="Remarks for ${html(person.full_name)}" maxlength="200"
+      value="${html(person.remarks)}" placeholder="Optional">` : html(person.remarks || "—")}</td>
+  </tr>`).join("");
+  const table = `<div class="table-wrap" tabindex="0" aria-label="Activity attendance roster">
+    <table class="attendance-table attendance-roster"><thead><tr><th scope="col">Person</th>
+      <th scope="col">Attendance</th><th scope="col">Remarks</th></tr></thead><tbody>${rows}</tbody></table>
+  </div>`;
+  const future = asLocalInput(activity.starts_at).slice(0, 10) > asLocalInput(new Date().toISOString()).slice(0, 10);
+  return picker + heading + (open ? `<form data-form="activity-attendance" data-activity="${html(activityKey(activity))}">
+    ${table}${feedback}
+    <div class="activity-footer">
+      <p class="form-note">${future ? "Finalization opens on the scheduled date (PHT)." : "Finalize to post attendance and mark this activity Completed."}</p>
+      <div class="button-row"><button type="submit" name="mode" value="draft" class="button button-outline">Save draft</button>
+        <button type="submit" name="mode" value="finalize" class="button button-primary"${future ? " disabled" : ""}>Finalize attendance</button></div>
+    </div>
+  </form>` : table);
+}
+
+export function activityStatusForm(activity) {
+  const choices = { planned: "Planned", ongoing: "Ongoing", cancelled: "Cancelled" };
+  const attendanceLink = activity.is_published === false ? "" :
+    `<div class="button-row"><a href="#officer/attendance/${html(activityKey(activity))}">Open attendance</a></div>`;
+  return `<form data-form="activity-status">
+    <p>${html(activity.title)} · ${dateTime(activity.starts_at)}</p>
+    <div>${activityBadge(activity.activity_status)}</div>
+    ${select("New status", "activity_status", choices, choices[activity.activity_status] ? activity.activity_status : "ongoing")}
+    <p class="form-note">Use Finalize attendance to mark the activity Completed.</p>
+    ${attendanceLink}
+    ${feedback}<div>${submit("Save status")}</div>
+  </form>`;
 }
 
 function attendanceDirectory(state, uploads) {
@@ -482,24 +584,27 @@ export function uploadForm() {
   </form>`;
 }
 
-export function attendanceUploadForm() {
+export function attendanceUploadForm(activities) {
+  if (!activities.some((activity) => attendanceIsOpen(activity.activity_status))) {
+    return empty("Publish a Planned or Ongoing meeting notice or event to upload attendance.");
+  }
   return `<form data-form="upload-attendance">
-    <p>Upload records for 1–250 approved accounts. Each listed member with notifications enabled receives a phone alert.</p>
-    ${field("Meeting or activity title", "session_title", 'maxlength="120" required')}
-    ${field("Attendance date", "session_date", 'type="date" required', asLocalInput(new Date().toISOString()).slice(0, 10))}
+    ${attendancePicker(activities)}
     <a href="./assets/attendance-template.csv" download>Download attendance CSV template</a>
     <label class="field">Attendance CSV<input type="file" name="attendance_csv" accept=".csv,text/csv" required></label>
-    <p class="form-note">Use Present, Late, Absent, or Excused. A new upload with the same date and title updates the listed accounts.</p>
+    <p class="form-note">Use Present, Late, Absent, or Excused. Uploads post the listed records and notify those members on enabled devices.</p>
     <div id="upload-preview"></div>${feedback}
     <div><button type="submit" class="button button-primary" disabled>Upload and notify</button></div>
   </form>`;
 }
 
-export function attendanceEntryForm(person) {
+export function attendanceEntryForm(person, activities) {
+  if (!activities.some((activity) => attendanceIsOpen(activity.activity_status))) {
+    return empty("There are no open meeting notices or events for this member.");
+  }
   return `<form data-form="post-member-attendance">
     <p>${html(person.full_name)} · ${html(person.email)}</p>
-    ${field("Meeting or activity", "session_title", 'maxlength="120" required')}
-    ${field("Attendance date", "session_date", 'type="date" required', asLocalInput(new Date().toISOString()).slice(0, 10))}
+    ${attendancePicker(activities)}
     ${select("Status", "attendance_status", attendanceStatuses, "", true)}
     ${field("Remarks", "remarks", 'maxlength="200"')}
     ${feedback}<div>${submit("Save and notify")}</div>
